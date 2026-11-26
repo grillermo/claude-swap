@@ -31,6 +31,17 @@ and adapt the upstream change around it.
   `tests/test_backup_keychain_setting.py`, `tests/test_config_cli.py`, `tests/test_settings.py`.
   After a merge, check that every backup read/write path upstream added or rewrote in
   `credentials.py` still honors the setting.
+- **Probed-valid verdict cache** on the `cswap run` reuse path: the `claude auth status --json`
+  probe spawns the whole CLI (~160ms a launch). A "valid" answer touches a sibling marker
+  `.<profile>.cswap-probed-valid` under `sessions/`; for 24h (`_VALID_VERDICT_TTL`) the lock-free
+  reuse check in `setup_session` (`_is_session_reusable`) trusts it as long as
+  `_artifacts_say_usable` still agrees, and otherwise probes as before. An "invalid" probe and
+  `_cleanup_failed_session` drop the marker; the re-checks under the bootstrap lock always probe.
+  Lives in `src/claude_swap/session.py` (`valid_marker_for`, `_record_probe_verdict`,
+  `_recently_probed_valid`, `_session_validity` wrapping `_probe_session_validity`); tests in
+  `tests/test_session.py::TestReuseVerdictCache`. After a merge, check that `setup_session`'s
+  first reuse check still calls `_is_session_reusable` and that upstream's probe changes landed in
+  `_probe_session_validity`.
 - **Tooling**: this `FORK.md`.
 
 When the fork gains a feature, add it here in the same commit, so the next sync knows to protect it.

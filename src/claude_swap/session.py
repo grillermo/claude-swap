@@ -247,6 +247,40 @@ def mark_session_stale(session_dir: Path) -> bool:
     except OSError:
         return False
 
+# Sibling marker whose mtime records the last time the auth-status probe
+# answered "valid" for a profile (fork feature, see FORK.md). The probe spawns
+# the whole `claude` CLI, ~160ms on every `cswap run`; within the TTL the
+# lock-free reuse check trusts that answer provided the cheap local artifacts
+# (credential material present, identity not drifted) still agree, ~25ms.
+VALID_MARKER = ".cswap-probed-valid"
+_VALID_VERDICT_TTL = 24 * 3600.0
+
+
+def valid_marker_for(session_dir: Path) -> Path:
+    """Where a profile's probed-valid marker lives: a sibling, like the stale one."""
+    return session_dir.parent / f".{session_dir.name}{VALID_MARKER}"
+
+
+def _record_probe_verdict(session_dir: Path, verdict: str) -> None:
+    """Remember a "valid" probe; forget it on "invalid". Best-effort."""
+    marker = valid_marker_for(session_dir)
+    try:
+        if verdict == "valid":
+            marker.touch()
+        elif verdict == "invalid":
+            marker.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _recently_probed_valid(session_dir: Path) -> bool:
+    try:
+        age = time.time() - valid_marker_for(session_dir).stat().st_mtime
+    except OSError:
+        return False
+    return 0 <= age < _VALID_VERDICT_TTL
+
+
 # Env vars that make claude bypass account OAuth entirely (verified against
 # claude 2.1.175). Dropped from the auth-status probe (they'd fake "logged in"
 # for the wrong reason) AND scrubbed from the session launch env with a
@@ -1058,7 +1092,7 @@ class SessionManager:
         stale = is_session_stale(session_dir) and profile_is_quiescent(session_dir)
 
         # Cheap reuse check without the lock: most launches hit this.
-        if not stale and self._is_session_valid(session_dir, email, org_uuid):
+        if not stale and self._is_session_reusable(session_dir, email, org_uuid):
             self._sync_sharing(session_dir, share, share_history)
             return session_dir, account_num, email
 
@@ -1308,10 +1342,39 @@ class SessionManager:
         delete_macos_keychain_entry(session_dir)
         shutil.rmtree(session_dir, ignore_errors=True)
         clear_session_stale(session_dir)
+        _record_probe_verdict(session_dir, "invalid")
 
     # -- validation ------------------------------------------------------
 
     def _session_validity(
+        self, session_dir: Path, email: str, org_uuid: str
+    ) -> str:
+        verdict = self._probe_session_validity(session_dir, email, org_uuid)
+        _record_probe_verdict(session_dir, verdict)
+        return verdict
+
+    def _is_session_reusable(
+        self, session_dir: Path, email: str, org_uuid: str
+    ) -> bool:
+        """The lock-free reuse check: ``_is_session_valid``, minus the probe
+        when one answered "valid" within ``_VALID_VERDICT_TTL``.
+
+        The probe is a local check too (no API call), so what it adds over the
+        artifacts is little: a logout deletes the credential material, an
+        in-session ``/login`` drifts the identity, and both are caught here.
+        Anything the artifacts can't vouch for falls through to the full probe,
+        never to "invalid". Only this path uses it: the re-checks under the
+        bootstrap lock and after a bootstrap still probe every time.
+        """
+        if (
+            session_dir.is_dir()
+            and _recently_probed_valid(session_dir)
+            and _artifacts_say_usable(session_dir, email, org_uuid)
+        ):
+            return True
+        return self._is_session_valid(session_dir, email, org_uuid)
+
+    def _probe_session_validity(
         self, session_dir: Path, email: str, org_uuid: str
     ) -> str:
         """``"valid"`` / ``"invalid"`` / ``"unknown"`` / ``"unreachable"``.

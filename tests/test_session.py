@@ -9,6 +9,7 @@ import os
 import shutil
 import sys
 import threading
+import time
 import unicodedata
 from datetime import UTC, datetime
 from pathlib import Path
@@ -869,6 +870,95 @@ def share_setup(temp_home: Path, seeded_switcher):
     session_dir = session_dir_for(seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL)
     session_dir.mkdir(parents=True)
     return source, session_dir, SessionManager(seeded_switcher)
+
+
+class TestReuseVerdictCache:
+    """``_is_session_reusable``: a recent "valid" probe stands in for the next
+    one while the local artifacts still agree (fork feature, FORK.md)."""
+
+    PAYLOAD = {
+        "loggedIn": True,
+        "authMethod": "claude.ai",
+        "email": ACCOUNT_EMAIL,
+        "orgId": ORG_UUID,
+    }
+
+    def _profile(self, tmp_path, email=ACCOUNT_EMAIL):
+        d = tmp_path / "profile"
+        d.mkdir()
+        (d / ".credentials.json").write_text("{}")
+        (d / ".claude.json").write_text(
+            json.dumps(
+                {"oauthAccount": {"emailAddress": email, "organizationUuid": ORG_UUID}}
+            )
+        )
+        return d
+
+    def _count_probes(self, monkeypatch, payload=None, rc=0):
+        calls = []
+
+        def fake_run(*a, **k):
+            calls.append(a)
+            return SimpleNamespace(
+                returncode=rc, stdout=json.dumps(payload or self.PAYLOAD), stderr=""
+            )
+
+        monkeypatch.setattr(session_mod.subprocess, "run", fake_run)
+        return calls
+
+    def test_second_reuse_skips_the_probe(self, manager, tmp_path, monkeypatch):
+        d = self._profile(tmp_path)
+        calls = self._count_probes(monkeypatch)
+        assert manager._is_session_reusable(d, ACCOUNT_EMAIL, ORG_UUID)
+        assert manager._is_session_reusable(d, ACCOUNT_EMAIL, ORG_UUID)
+        assert len(calls) == 1
+        assert session_mod.valid_marker_for(d).exists()
+
+    def test_expired_verdict_probes_again(self, manager, tmp_path, monkeypatch):
+        d = self._profile(tmp_path)
+        calls = self._count_probes(monkeypatch)
+        assert manager._is_session_reusable(d, ACCOUNT_EMAIL, ORG_UUID)
+        old = time.time() - session_mod._VALID_VERDICT_TTL - 60
+        os.utime(session_mod.valid_marker_for(d), (old, old))
+        assert manager._is_session_reusable(d, ACCOUNT_EMAIL, ORG_UUID)
+        assert len(calls) == 2
+
+    def test_drifted_identity_probes_again(self, manager, tmp_path, monkeypatch):
+        """An in-session /login to another account is not vouched for."""
+        d = self._profile(tmp_path)
+        calls = self._count_probes(monkeypatch)
+        assert manager._is_session_reusable(d, ACCOUNT_EMAIL, ORG_UUID)
+        (d / ".claude.json").write_text(
+            json.dumps({"oauthAccount": {"emailAddress": "other@example.com"}})
+        )
+        self._count_probes(monkeypatch, {**self.PAYLOAD, "email": "other@example.com"})
+        assert not manager._is_session_reusable(d, ACCOUNT_EMAIL, ORG_UUID)
+        assert len(calls) == 1  # the first fake; the second one answered
+        assert not session_mod.valid_marker_for(d).exists()
+
+    def test_missing_credentials_probe_again(self, manager, tmp_path, monkeypatch):
+        d = self._profile(tmp_path)
+        self._count_probes(monkeypatch)
+        assert manager._is_session_reusable(d, ACCOUNT_EMAIL, ORG_UUID)
+        (d / ".credentials.json").unlink()
+        calls = self._count_probes(monkeypatch, rc=1)
+        assert not manager._is_session_reusable(d, ACCOUNT_EMAIL, ORG_UUID)
+        assert len(calls) == 1
+
+    def test_invalid_probe_is_never_cached(self, manager, tmp_path, monkeypatch):
+        d = self._profile(tmp_path)
+        calls = self._count_probes(monkeypatch, rc=1)
+        assert not manager._is_session_reusable(d, ACCOUNT_EMAIL, ORG_UUID)
+        assert not manager._is_session_reusable(d, ACCOUNT_EMAIL, ORG_UUID)
+        assert len(calls) == 2
+        assert not session_mod.valid_marker_for(d).exists()
+
+    def test_cleanup_forgets_the_verdict(self, manager, tmp_path, monkeypatch):
+        d = self._profile(tmp_path)
+        self._count_probes(monkeypatch)
+        assert manager._is_session_reusable(d, ACCOUNT_EMAIL, ORG_UUID)
+        manager._cleanup_failed_session(d)
+        assert not session_mod.valid_marker_for(d).exists()
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="symlink mode is POSIX-only")
